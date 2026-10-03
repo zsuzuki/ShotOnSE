@@ -1,14 +1,17 @@
-#include "ShotOnSE/ShotOnSE.hpp"
+#include "ShotOnSE/Mixer.hpp"
 
 #include <AudioToolbox/AudioToolbox.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+
 #include <unordered_set>
 
 namespace shotonse {
@@ -76,13 +79,6 @@ void checkAudio(OSStatus status, std::string_view operation)
     }
 }
 
-struct Playback {
-    AudioQueueRef queue = nullptr;
-    AudioQueueBufferRef buffer = nullptr;
-    std::mutex disposeMutex;
-    bool disposed = false;
-};
-
 } // namespace
 
 Error::Error(const std::string& message)
@@ -97,6 +93,9 @@ SoundBuffer SoundBuffer::loadWav(std::string_view path)
         throw Error("Could not open WAV file: " + std::string(path));
     }
 
+    file.seekg(0, std::ios::end);
+    if (file.tellg() < 0 || file.tellg() > 64 * 1024 * 1024) throw Error("WAV exceeds 64 MiB limit");
+    file.seekg(0);
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
     if (bytes.size() < 12 || !tagEquals(bytes, 0, "RIFF") || !tagEquals(bytes, 8, "WAVE")) {
         throw Error("Not a RIFF/WAVE file: " + std::string(path));
@@ -158,7 +157,8 @@ SoundBuffer SoundBuffer::loadWav(std::string_view path)
 
 SoundBuffer SoundBuffer::fromPcm16(SoundFormat format, std::vector<std::int16_t> samples)
 {
-    if (format.channels == 0 || format.sampleRate == 0 || format.bitsPerSample != 16) {
+    if ((format.channels != 1 && format.channels != 2) || format.sampleRate < 8000 ||
+        format.sampleRate > 192000 || format.bitsPerSample != 16 || samples.size() % format.channels != 0) {
         throw Error("SoundBuffer requires 16-bit PCM format with a valid sample rate and channel count");
     }
 
@@ -193,131 +193,64 @@ bool SoundBuffer::empty() const noexcept
 }
 
 struct SoundPlayer::Impl {
-    struct State {
-        std::mutex mutex;
-        std::unordered_set<Playback*> active;
-        bool alive = true;
-    };
-
-    std::shared_ptr<State> state = std::make_shared<State>();
-
-    ~Impl()
-    {
-        shutdown();
-    }
-
-    void play(const SoundBuffer& sound, float volume)
-    {
-        if (sound.empty()) {
-            return;
-        }
-
-        const auto& format = sound.format();
-        AudioStreamBasicDescription description {};
-        description.mSampleRate = format.sampleRate;
-        description.mFormatID = kAudioFormatLinearPCM;
-        description.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
-        description.mBytesPerPacket = format.channels * sizeof(std::int16_t);
-        description.mFramesPerPacket = 1;
-        description.mBytesPerFrame = format.channels * sizeof(std::int16_t);
-        description.mChannelsPerFrame = format.channels;
-        description.mBitsPerChannel = format.bitsPerSample;
-
-        auto playback = std::make_shared<Playback>();
-
+    SoundMixer mixer;
+    AudioQueueRef queue = nullptr;
+    std::atomic<bool> failed{false};
+    std::mutex cleanupMutex;
+    std::condition_variable cleanupWake;
+    bool stopping = false;
+    std::thread cleanupThread;
+    Impl() {
+        AudioStreamBasicDescription format{};
+        format.mSampleRate = SoundMixer::sampleRate;
+        format.mFormatID = kAudioFormatLinearPCM;
+        format.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+        format.mBytesPerPacket = format.mBytesPerFrame = 4;
+        format.mFramesPerPacket = 1;
+        format.mChannelsPerFrame = 2;
+        format.mBitsPerChannel = 16;
         try {
-            checkAudio(AudioQueueNewOutput(&description, &Impl::onBufferPlayed, nullptr, nullptr,
-                                           kCFRunLoopCommonModes, 0, &playback->queue),
-                       "AudioQueueNewOutput");
-
-            const auto byteCount = static_cast<UInt32>(sound.samples().size_bytes());
-            checkAudio(AudioQueueAllocateBuffer(playback->queue, byteCount, &playback->buffer),
-                       "AudioQueueAllocateBuffer");
-            std::memcpy(playback->buffer->mAudioData, sound.samples().data(), byteCount);
-            playback->buffer->mAudioDataByteSize = byteCount;
-
-            volume = std::clamp(volume, 0.0f, 1.0f);
-            checkAudio(AudioQueueSetParameter(playback->queue, kAudioQueueParam_Volume, volume),
-                       "AudioQueueSetParameter");
-            checkAudio(AudioQueueEnqueueBuffer(playback->queue, playback->buffer, 0, nullptr),
-                       "AudioQueueEnqueueBuffer");
-
-            {
-                std::lock_guard lock(state->mutex);
-                if (state->alive) {
-                    state->active.insert(playback.get());
-                }
+            checkAudio(AudioQueueNewOutput(&format, &Impl::onBufferPlayed, this, nullptr,
+                                          nullptr, 0, &queue), "AudioQueueNewOutput");
+            for (int i = 0; i < 3; ++i) {
+                AudioQueueBufferRef buffer = nullptr;
+                checkAudio(AudioQueueAllocateBuffer(queue, 512 * 4, &buffer), "AudioQueueAllocateBuffer");
+                std::memset(buffer->mAudioData, 0, 512 * 4);
+                buffer->mAudioDataByteSize = 512 * 4;
+                checkAudio(AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr), "AudioQueueEnqueueBuffer");
             }
-
-            checkAudio(AudioQueueStart(playback->queue, nullptr), "AudioQueueStart");
-
-            const auto duration = std::chrono::duration<double>(sound.durationSeconds());
-            auto sharedState = state;
-            std::thread([playback, sharedState, duration] {
-                std::this_thread::sleep_for(duration + std::chrono::milliseconds(100));
-                {
-                    std::lock_guard lock(sharedState->mutex);
-                    sharedState->active.erase(playback.get());
+            checkAudio(AudioQueueStart(queue, nullptr), "AudioQueueStart");
+            cleanupThread = std::thread([this] {
+                std::unique_lock lock(cleanupMutex);
+                while (!cleanupWake.wait_for(lock, std::chrono::milliseconds(10),
+                                             [this] { return stopping; })) {
+                    lock.unlock();
+                    mixer.collectFinished();
+                    lock.lock();
                 }
-                disposePlayback(playback.get());
-            }).detach();
+            });
         } catch (...) {
-            disposePlayback(playback.get());
+            if (queue) AudioQueueDispose(queue, true);
             throw;
         }
     }
-
-    void stopAll()
-    {
-        std::vector<Playback*> playbacks;
+    ~Impl() {
+        if (queue) AudioQueueDispose(queue, true);
         {
-            std::lock_guard lock(state->mutex);
-            playbacks.assign(state->active.begin(), state->active.end());
-            state->active.clear();
+            std::lock_guard lock(cleanupMutex);
+            stopping = true;
         }
-
-        for (auto* playback : playbacks) {
-            disposePlayback(playback);
-        }
+        cleanupWake.notify_one();
+        if (cleanupThread.joinable()) cleanupThread.join();
+        mixer.stopAll();
     }
-
-    void shutdown()
-    {
-        std::vector<Playback*> playbacks;
-        {
-            std::lock_guard lock(state->mutex);
-            state->alive = false;
-            playbacks.assign(state->active.begin(), state->active.end());
-            state->active.clear();
-        }
-
-        for (auto* playback : playbacks) {
-            disposePlayback(playback);
-        }
-    }
-
-    static void disposePlayback(Playback* playback)
-    {
-        if (playback == nullptr) {
-            return;
-        }
-        std::lock_guard lock(playback->disposeMutex);
-        if (playback->disposed) {
-            return;
-        }
-        playback->disposed = true;
-
-        if (playback->queue != nullptr) {
-            AudioQueueStop(playback->queue, true);
-            if (playback->buffer != nullptr) {
-                AudioQueueFreeBuffer(playback->queue, playback->buffer);
-            }
-            AudioQueueDispose(playback->queue, true);
-        }
-    }
-
-    static void onBufferPlayed(void*, AudioQueueRef, AudioQueueBufferRef)
-    {
+    static void onBufferPlayed(void* data, AudioQueueRef queue, AudioQueueBufferRef buffer) noexcept {
+        auto &self = *static_cast<Impl*>(data);
+        try {
+            self.mixer.render({static_cast<std::int16_t*>(buffer->mAudioData), 512 * 2});
+            buffer->mAudioDataByteSize = 512 * 4;
+            if (AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr) != noErr) self.failed = true;
+        } catch (...) { self.failed = true; }
     }
 };
 
@@ -334,12 +267,16 @@ SoundPlayer& SoundPlayer::operator=(SoundPlayer&&) noexcept = default;
 
 void SoundPlayer::play(const SoundBuffer& sound, float volume)
 {
-    impl_->play(sound, volume);
+    playVoice(std::make_shared<SoundBuffer>(sound), {volume, 1, false});
 }
-
-void SoundPlayer::stopAll()
+VoiceId SoundPlayer::playVoice(std::shared_ptr<const SoundBuffer> sound, const PlayOptions& options)
 {
-    impl_->stopAll();
+    if (!impl_ || impl_->failed) throw Error("SoundPlayer output unavailable");
+    return impl_->mixer.play(std::move(sound), options);
 }
-
+void SoundPlayer::setVolume(VoiceId id, float volume) { if (impl_) impl_->mixer.setVolume(id, volume); }
+void SoundPlayer::stop(VoiceId id) { if (impl_) impl_->mixer.stop(id); }
+void SoundPlayer::stopAll() { if (impl_) impl_->mixer.stopAll(); }
+std::size_t SoundPlayer::activeVoiceCount() const { return impl_ ? impl_->mixer.activeVoiceCount() : 0; }
+bool SoundPlayer::healthy() const noexcept { return impl_ && !impl_->failed; }
 } // namespace shotonse

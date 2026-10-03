@@ -36,6 +36,14 @@ private:
     std::vector<std::int16_t> samples_;
 };
 
+using VoiceId = std::uint64_t;
+inline constexpr VoiceId invalidVoice = 0;
+struct PlayOptions {
+    float volume = 1;
+    float pitch = 1;
+    bool loop = false;
+};
+
 class SoundPlayer final {
 public:
     SoundPlayer();
@@ -47,7 +55,13 @@ public:
     SoundPlayer& operator=(SoundPlayer&&) noexcept;
 
     void play(const SoundBuffer& sound, float volume = 1.0f);
+    // The buffer is retained until completion or stop; looping voices use the same handle.
+    VoiceId playVoice(std::shared_ptr<const SoundBuffer> sound, const PlayOptions& options);
+    void setVolume(VoiceId id, float volume);
+    void stop(VoiceId id);
     void stopAll();
+    [[nodiscard]] std::size_t activeVoiceCount() const;
+    [[nodiscard]] bool healthy() const noexcept;
 
 private:
     struct Impl;
